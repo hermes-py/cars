@@ -1,37 +1,39 @@
-"""Pist modeli.
+"""Track model.
 
-Eski surum tek bir kapali halkaydi. Bu surumde pist, birden cok "cizgi"den
-(stroke) olusur:
+The old version was a single closed loop. In this version the track consists of
+several "strokes":
 
-  - Ilk kapali cizgi ANA devredir (baslangic/bitis cizgisi onun uzerindedir).
-  - Sonraki cizgiler ana devreye ya da birbirine KAVSAK ile baglanir
-    (ayrilan/birlesen yollar), ya da hicbir yere baglanmaz (CIKMAZ SOKAK).
-  - Iki yol birbirini keserse ve orada kavsak yoksa, SONRA gelen yol
-    USTTEN gecer (koprulu kavsak). Ust ve alt yolun duvarlari farkli
-    katmandadir; arac sadece kendi katmanindaki duvarlari gorur, boylece
-    alttan gecerken ustteki yol onu sasirtmaz.
+  - The first closed stroke is the MAIN circuit (the start / finish line sits on it).
+  - Later strokes are attached to the main circuit or to each other with JUNCTIONS
+    (forking / merging roads), or attached to nothing (DEAD END).
+  - If two roads cross and there is no junction there, the road that comes LATER
+    passes OVER (bridge crossing). The walls of the upper and lower road are on
+    different layers; a car only sees the walls on its own layer, so while it passes
+    underneath, the road above does not confuse it.
 
-Yapay zekanin ilerlemesi artik "kacinci checkpoint" ile degil, ROTA GRAFIGI
-uzerinden "bitise kalan mesafe" ile olculur. Boylece:
-  - Cikmaz sokaga giren arac odul kazanmaz (kalan mesafesi artar),
-  - Ayrilan yollarda kisa olan yol daha hizli odul kazandirir.
+The AI's progress is no longer measured by "which checkpoint" but by the "distance
+remaining to the finish" on the ROUTE GRAPH. This way:
+  - a car that enters a dead end earns no reward (its remaining distance grows),
+  - on forking roads the shorter road pays off faster.
 """
 
 import heapq
 import math
 import random
+
+import numpy as np
 import pygame
 
-SAMPLE_SPACING = 24.0      # merkez cizgi ornekleme araligi (px)
-SNAP_RADIUS = 48.0         # bu mesafedeki uc noktalar kavsak olur
-LOOKAHEAD_SAMPLES = 4      # YSA'ya verilen "ileri bak" mesafesi (~100px)
+SAMPLE_SPACING = 24.0      # centre-line sampling interval (px)
+SNAP_RADIUS = 48.0         # end points within this distance become junctions
+LOOKAHEAD_SAMPLES = 4      # "look ahead" distance given to the NN (~100 px)
 
 
 # ----------------------------------------------------------------------
-# Temel geometri
+# Basic geometry
 # ----------------------------------------------------------------------
 def _cross_params(p1, p2, p3, p4):
-    """Iki dogru parcasinin kesisim parametreleri (ua, ub) ya da None."""
+    """Intersection parameters (ua, ub) of two line segments, or None."""
     x1, y1 = p1[0], p1[1]
     x2, y2 = p2[0], p2[1]
     x3, y3 = p3[0], p3[1]
@@ -46,7 +48,7 @@ def _cross_params(p1, p2, p3, p4):
 
 
 def line_intersection(p1, p2, p3, p4):
-    """Kesisim varsa p1'den kesisim noktasina mesafe, yoksa None."""
+    """Distance from p1 to the intersection point if they intersect, otherwise None."""
     r = _cross_params(p1, p2, p3, p4)
     if r is None:
         return None
@@ -57,7 +59,7 @@ def line_intersection(p1, p2, p3, p4):
 
 
 def segments_intersect(p1, p2, p3, p4):
-    """Sadece kesisip kesismedigi (mesafe hesabi yok, daha hizli)."""
+    """Only whether they intersect (no distance computation, faster)."""
     r = _cross_params(p1, p2, p3, p4)
     if r is None:
         return False
@@ -66,7 +68,7 @@ def segments_intersect(p1, p2, p3, p4):
 
 
 def _seg_cross_strict(p1, p2, p3, p4):
-    """Uc noktalari haric kesisim (komsu segmentler yanlis pozitif vermesin)."""
+    """Intersection excluding the end points (so adjacent segments do not give false positives)."""
     r = _cross_params(p1, p2, p3, p4)
     if r is None:
         return False
@@ -75,9 +77,9 @@ def _seg_cross_strict(p1, p2, p3, p4):
 
 
 def _seg_cross_half_open(p1, p2, p3, p4):
-    """Kopru tespiti icin kesisim: [0, 1) yari-acik aralik.
-    Kesisim tam bir ORNEK NOKTASINDA olursa (ua=1 ve bir sonraki segmentte ua=0)
-    sikı aralik ikisini de kacirir; yari-acik aralik onu TAM BIR kez yakalar."""
+    """Intersection for bridge detection: half-open range [0, 1).
+    If the intersection falls exactly on a SAMPLE POINT (ua=1 and ua=0 on the next
+    segment) a strict range misses both; the half-open range catches it EXACTLY once."""
     r = _cross_params(p1, p2, p3, p4)
     if r is None:
         return False
@@ -95,16 +97,16 @@ def _point_seg_dist(px, py, a, b):
 
 
 def closed_or_next(st, i, n):
-    """Bu ornekten sonraki segment var mi (kapali yolda hep, acik yolda son ornek haric)?"""
+    """Is there a segment after this sample (always on a closed road, except for the last sample on an open road)?"""
     return st["closed"] or i < n - 1
 
 
 # ----------------------------------------------------------------------
-# Uzamsal izgara
+# Spatial grid
 # ----------------------------------------------------------------------
 class WallGrid:
-    """Duvar segmentlerini hucrelere boler; sorgu sadece ilgili hucrelere bakar.
-    Duvarlar (p1, p2, layer) uclusudur."""
+    """Splits wall segments into cells; a query only looks at the relevant cells.
+    Walls are (p1, p2, layer) triples."""
 
     def __init__(self, walls, cell=50):
         self.cell = cell
@@ -150,7 +152,7 @@ class WallGrid:
         return cells
 
     def near(self, x, y, r):
-        """(x, y) noktasinin r yaricapli cevresindeki hucrelerde bulunan duvarlar."""
+        """Walls found in the cells around point (x, y) within radius r."""
         c = self.cell
         seen = {}
         for gx in range(int((x - r) // c), int((x + r) // c) + 1):
@@ -171,40 +173,42 @@ class WallGrid:
 
 
 # ----------------------------------------------------------------------
-# Rota alani: konumdan "bitise kalan mesafe" ve yol yonu sorgusu
+# Route field: "distance remaining to the finish" and road-direction query from a position
 # ----------------------------------------------------------------------
 class RouteField:
-    """Merkez cizgi orneklerini izgaraya koyar; bir konum icin en yakin
-    ornegi bulur. Ornekler: (x, y, tangent_x, tangent_y, dist_to_goal,
+    """Puts the centre-line samples into a grid; finds the nearest sample for a position.
+    Samples: (x, y, tangent_x, tangent_y, dist_to_goal,
     layer, stroke_id, idx)."""
 
-    JUMP_PENALTY = 200.0  # baska bir yola/noktaya atlamanin maliyeti (px^2, ~14px)
-    STICK_GAP = 10        # 'yakin' sayilan indeks farki
-    # Baska KATMANDAKI (kopru ustu/alti) ornege gecmenin maliyeti (px^2 = 100 px).
-    # Yolun icindeki hicbir konum (yari genislik <= ~46 px) bu esigi gecemez, yani arac
-    # katmani sadece KENDI yolu boyunca (rampada) degistirebilir; alt yoldayken kesisimdeki
-    # ust yolun merkez cizgisine 'isinlanamaz'. Yolun 100 px'ten uzagina cikarsa (kazayla
-    # baska yola gecmis) yine de bulunabilir.
+    JUMP_PENALTY = 200.0  # cost of jumping to another road / point (px^2, ~14 px)
+    STICK_GAP = 10        # index difference that counts as 'near'
+    # Cost of switching to a sample on another LAYER (above / below a bridge) (px^2 = 100 px).
+    # No position inside the road (half width <= ~46 px) can exceed this threshold, so a car
+    # can only change layer along ITS OWN road (on the ramp); while on the lower road it
+    # cannot be 'teleported' onto the centre line of the upper road at the crossing. If it
+    # leaves the road by more than 100 px (accidentally jumped to another road) it can still
+    # be found.
     LAYER_PENALTY = 10000.0
 
     def __init__(self, samples, stroke_info=None, cell=70):
         self.samples = samples
         self.cell = cell
-        self.info = stroke_info or {}      # sid -> (uzunluk, kapali_mi)
+        self.info = stroke_info or {}      # sid -> (length, is_closed)
         self.grid = {}
-        self.by_key = {}                   # (yol id, idx) -> ornek (katman sorgusu icin)
+        self.by_key = {}                   # (road id, idx) -> sample (for the layer query)
         for s in samples:
             key = (int(s[0] // cell), int(s[1] // cell))
             self.grid.setdefault(key, []).append(s)
             self.by_key[(s[6], s[7])] = s
 
     def nearest(self, x, y, heading_rad=None, prev=None, radius=2):
-        """En yakin ornek.
+        """Nearest sample.
 
-        prev=(stroke_id, idx): arac onceki adimda hangi yolun hangi noktasindaysa
-        o yolun yakin orneklerine YAPISIR. Boylece kopru kesisiminde alttaki yolda
-        giden arac ustteki yola atlayip karismaz.
-        heading: prev yoksa (ilk adim), aracin yonune uyan yol tercih edilir."""
+        prev=(stroke_id, idx): STICKS to the nearby samples of the road and point the car
+        was on in the previous step. This way a car driving on the lower road at a
+        bridge crossing cannot jump to the upper road and get confused.
+        heading: if there is no prev (first step), the road matching the car's direction
+        is preferred."""
         c = self.cell
         cx, cy = int(x // c), int(y // c)
         best = None
@@ -244,15 +248,15 @@ class RouteField:
 
 # ----------------------------------------------------------------------
 class Track:
-    MAX_WIDTH_STEP = 8.0        # ardisik ornekler arasi max yari genislik farki
-    # Kavsakta bir duvarin 'baska yolun icinde' sayilma esigi: yari genislik*MUL + ADD.
-    # Cok cömert olursa iki yolun medyan duvarlari arasinda dar bir yarik kalir.
+    MAX_WIDTH_STEP = 8.0        # max half-width difference between consecutive samples
+    # Threshold for a wall at a junction to count as 'inside another road': half width * MUL + ADD.
+    # If it is too generous, a narrow gap remains between the median walls of the two roads.
     CORRIDOR_MUL = 1.15
     CORRIDOR_ADD = 3.0
-    # Mühürleme: bu orandan uzaktaki (sürülebilir alanin disindaki) parcalar geri kapatilir.
-    # Denetimin 0.98'lik esiginden biraz kucuk: sinirdaki yuvarlama delikleri kalmasin.
+    # Sealing: pieces farther than this ratio (outside the drivable area) are closed back up.
+    # Slightly smaller than the audit's 0.98 threshold: so no rounding holes remain at the border.
     SEAL_MUL = 0.9
-    CROSS_RAMP = 4              # kopru rampasinin ornek cinsinden uzunlugu
+    CROSS_RAMP = 4              # length of the bridge ramp in samples
 
     def __init__(self, width, height):
         self.width = width
@@ -260,10 +264,10 @@ class Track:
         self.skidmarks = []
         self.walls = []
         self.wall_grid = WallGrid([])
-        self.strokes = []           # her biri dict: pts, half, layer, closed
-        self.edges = []             # cizim icin: (inner, outer, layer)
-        self.junctions = []         # (x, y) kavsak noktalari
-        self.crossings = []         # (x, y) kopru noktalari
+        self.strokes = []           # each one a dict: pts, half, layer, closed
+        self.edges = []             # for drawing: (inner, outer, layer)
+        self.junctions = []         # (x, y) junction points
+        self.crossings = []         # (x, y) bridge points
         self.route = RouteField([])
         self.lap_length = 1.0
         self.finish_line = None
@@ -277,20 +281,21 @@ class Track:
         self.junction_mismatch = 0
         self.drive_issues = 0
         self.sealed_pieces = 0
-        self.layer_method = "kesisim"
+        self.layer_method = "crossing"
         self.look_target = {}
         self._deck_polys = []
         self._wall_lines = []
         self._layer_cache = None
+        self._wall_arrays = {}       # layer -> numpy wall arrays for the sensors
         self.generate_track(level=0)
 
     # ------------------------------------------------------------------
-    # Merkez cizgi yardimcilari
+    # Centre-line helpers
     # ------------------------------------------------------------------
     @staticmethod
     def smooth_points(points, iterations=2, closed=True):
-        """Chaikin kose kesme. Noktalar (x, y) ya da (x, y, genislik) olabilir;
-        tum bilesenler birlikte yumusar, boylece genislik noktayla tasinir."""
+        """Chaikin corner cutting. Points can be (x, y) or (x, y, width);
+        all components are smoothed together, so the width travels with the point."""
         if len(points) < 3:
             return list(points)
         pts = list(points)
@@ -312,7 +317,7 @@ class Track:
 
     @staticmethod
     def resample(points, spacing=SAMPLE_SPACING, closed=True):
-        """Egriyi (yaklasik) esit aralikli noktalara yeniden ornekler."""
+        """Resamples the curve into (approximately) equally spaced points."""
         n = len(points)
         if n < 2:
             return list(points)
@@ -338,7 +343,7 @@ class Track:
 
     @staticmethod
     def curvature_radius(pts, closed=True):
-        """Her nokta icin yerel egrilik yaricapi (duzse cok buyuk deger)."""
+        """Local radius of curvature for every point (a very large value when straight)."""
         n = len(pts)
         radii = []
         for i in range(n):
@@ -355,8 +360,8 @@ class Track:
 
     @staticmethod
     def relax_tight_curves(pts, floor=28.0, factor=1.15, max_iter=60, closed=True):
-        """Yaricapi gereken degerin altinda kalan noktalari komsulariyla
-        yumusatir. Duz kisimlar oldugu gibi kalir."""
+        """Smooths the points whose radius is below the required value together with their
+        neighbours. Straight parts stay as they are."""
         pts = list(pts)
         n = len(pts)
         for _ in range(max_iter):
@@ -383,8 +388,8 @@ class Track:
 
     @staticmethod
     def find_crossings(inner, outer, closed=True, layers=None):
-        """Ic/dis kenarlarda kesisen segmentlerin indekslerini dondurur.
-        Bos kume = katlanma yok. Izgara ile hizlandirilmistir."""
+        """Returns the indices of the segments that intersect on the inner / outer edges.
+        An empty set = no folding. Accelerated with a grid."""
         n = len(inner)
         last = n if closed else n - 1
         segs = []
@@ -418,24 +423,24 @@ class Track:
                         if d <= 1:
                             continue
                     if layers is not None and layers[i1] != layers[i2]:
-                        continue          # farkli katman = ust gecit, kesismesi normal
+                        continue          # different layer = overpass, crossing is normal
                     if _seg_cross_strict(a1, b1, a2, b2):
                         bad.add(i1)
                         bad.add(i2)
         return bad
 
     # ------------------------------------------------------------------
-    # Pist kurulumu
+    # Track construction
     # ------------------------------------------------------------------
     def build_from_points(self, center_points, track_width=40, widths=None):
-        """Geriye uyumluluk: tek kapali cizgiden pist kurar."""
+        """Backward compatibility: builds a track from a single closed stroke."""
         stroke = {"points": list(center_points), "widths": widths,
                   "width": track_width, "closed": True}
         return self.build_from_strokes([stroke])
 
     def _build_impl(self, raw_strokes, curve_floor=28.0, layer_mode=None):
-        """Cizgilerden pist kurar. Her cizgi dict: points, widths|width, closed.
-        Ilk KAPALI cizgi ana devredir."""
+        """Builds the track from strokes. Each stroke is a dict: points, widths|width, closed.
+        The first CLOSED stroke is the main circuit."""
         prepared = []
         for st in raw_strokes:
             pts = st.get("points", [])
@@ -478,7 +483,7 @@ class Track:
         self._assign_layers(prepared, junctions)
         if layer_mode == "overlap":
             self._resolve_overlaps(prepared, junctions)
-        # Kavsagin iki ucu ayni katmanda olmali (bir yol koprude, digeri zeminde olamaz)
+        # Both ends of a junction must be on the same layer (one road cannot be on a bridge and the other on the ground)
         self.junction_mismatch = sum(
             1 for j in junctions
             if prepared[j["a"][0]]["layer"][j["a"][1]] != prepared[j["b"][0]]["layer"][j["b"][1]])
@@ -491,14 +496,14 @@ class Track:
         self.skidmarks.clear()
         self._build_road_mask()
         self._build_wall_visuals()
-        self._layer_cache = None          # cizim onbellegi yeniden uretilecek
+        self._layer_cache = None          # the draw cache will be regenerated
         return ok
 
     def export_strokes(self):
-        """Kurulmus pisti editorde yeniden duzenlenebilir CIZGI listesine cevirir.
-        Noktalar kurulmus (yumusatilmis, kavsaga yapistirilmis) merkez cizgiden,
-        genislikler ISTENEN yari genislikten (want) alinir: yol daraltmalari
-        kalici olmasin, yeniden kurulunca tekrar hesaplansin."""
+        """Converts the built track back into a STROKE list that can be re-edited in the editor.
+        Points come from the built (smoothed, junction-snapped) centre line, widths from the
+        WANTED half width (want): road narrowings should not be permanent, they are
+        recomputed when the track is rebuilt."""
         out = []
         for st in self.strokes:
             out.append({
@@ -509,8 +514,8 @@ class Track:
         return out
 
     def _quality(self):
-        """Kurulmus pistin kusur puani: (katlanma+surus+kavsak uyumsuzlugu, daralan ornek).
-        (0, 0) = temiz. Kucuk = iyi."""
+        """Defect score of the built track: (folds + driving issues + junction mismatches, narrowed samples).
+        (0, 0) = clean. Smaller = better."""
         thin = 0
         for st in self.strokes:
             for h, w in zip(st.get("half", ()), st["want"]):
@@ -518,28 +523,54 @@ class Track:
                     thin += 1
         return (self.folds + self.drive_issues + self.junction_mismatch, thin)
 
+    # Track-state fields that are reassigned (not modified in place) during construction.
+    _STATE_FIELDS = ("strokes", "edges", "walls", "wall_grid", "junctions", "crossings",
+                     "route", "lap_length", "finish_line", "start_pos", "start_angle",
+                     "max_layer", "folds", "min_half", "dropped_strokes",
+                     "junction_mismatch", "drive_issues", "sealed_pieces", "layer_method",
+                     "look_target", "_deck_polys", "_wall_lines", "_layer_cache",
+                     "_wall_arrays")
+
+    def _snapshot(self):
+        """Saves the current state of the track (a copy of the references). _build_impl does not modify
+        these fields in place, it reassigns them; so references are enough."""
+        return {k: getattr(self, k) for k in self._STATE_FIELDS}
+
+    def _restore(self, snap):
+        for k, v in snap.items():
+            setattr(self, k, v)
+
     def build_from_strokes(self, raw_strokes, curve_floor=28.0, overlap_layers=False):
-        """Cizgilerden pist kurur. overlap_layers=True (editor): once mevcut yontemle kurar;
-        sonuc BOZUKSA (katlanma/duvara yakin surus/daralan yol) katmanlari ornek bazli
-        yeniden atayan yontemi dener ve DAHA IYI olani tutar. Temiz pist hic degismez."""
+        """Builds the track from strokes. overlap_layers=True (editor): builds with the current method
+        first; if the result is BAD (folds / driving too close to walls / narrowed road) it tries the
+        method that reassigns layers per sample and keeps the BETTER one. A clean track never changes.
+
+        TRANSACTIONAL: if construction fails, the previous working track is restored exactly
+        (previously half-built walls + the old route could stay together and corrupt the track)."""
+        before = self._snapshot()
         ok = self._build_impl(raw_strokes, curve_floor, None)
-        self.layer_method = "kesisim"
-        if not (overlap_layers and ok):
-            return ok
+        self.layer_method = "crossing"
+        if not ok:
+            self._restore(before)
+            return False
+        if not overlap_layers:
+            return True
         q0 = self._quality()
         if q0 == (0, 0):
-            return ok
+            return True
+        first = self._snapshot()
         ok2 = self._build_impl(raw_strokes, curve_floor, "overlap")
         if ok2 and self._quality() < q0:
-            self.layer_method = "ust-uste-binme"
+            self.layer_method = "overlap"
             return True
-        return self._build_impl(raw_strokes, curve_floor, None)       # daha iyi degil: geri don
+        self._restore(first)         # not better: the first build comes back exactly (no 3rd build needed)
+        return True
 
     def count_drive_issues(self, step=6.0, clearance=8.0):
-        """Hizli surus denetimi: her yolun merkez cizgisi boyunca (kendi katmaninda)
-        ilerleyen sanal aracin duvara `clearance` px'ten yaklastigi nokta sayisi.
-        Sifir olmali. Cikmaz sokagin serbest ucu (kapak duvari) haric tutulur.
-        Bu, kavsak agizlarinda duvar kiyintilari gibi nadir kusurlari yakalar."""
+        """Fast driving audit: along the centre line of every road (on its own layer), the number
+        of points where a virtual car comes closer than `clearance` px to a wall.
+        Must be zero. The free end of a dead end (the cap wall) is excluded.
+        This catches rare defects such as wall remnants at junction mouths."""
         tips = []
         for st in self.strokes:
             if st["closed"]:
@@ -576,8 +607,8 @@ class Track:
         return issues
 
     def count_folds(self):
-        """Ayni katmandaki duvarlarin birbirini kesme sayisi. 0 olmali.
-        (Farkli katmanlar kopruyu ifade eder, kesismeleri normaldir.)"""
+        """Number of walls on the same layer that cross each other. Must be 0.
+        (Different layers mean a bridge, their crossing is normal.)"""
         grid = WallGrid(self.walls, cell=60)
         seen = set()
         bad = 0
@@ -604,17 +635,17 @@ class Track:
 
     @staticmethod
     def _is_tiny_poke(a, b, ua, ub, short=14.0, depth=3.5):
-        """Mühürlenen kucuk duvar parcasi, komsu duvarin uzerine <=3.5 px tasiyorsa
-        gercek bir katlanma degildir (kavsak agzi kosesi)."""
+        """If a small sealed wall piece overlaps the neighbouring wall by <= 3.5 px it is not
+        a real fold (junction-mouth corner)."""
         for seg, u in ((a, ua), (b, ub)):
             L = math.hypot(seg[1][0] - seg[0][0], seg[1][1] - seg[0][1])
             if L < short and min(u, 1.0 - u) * L < depth:
                 return True
         return False
 
-    # -- kavsaklar ------------------------------------------------------
+    # -- junctions ------------------------------------------------------
     def _link_junctions(self, strokes):
-        """Acik cizgilerin uclarini yakinindaki yola baglar (kavsak)."""
+        """Attaches the ends of open strokes to a nearby road (junction)."""
         junctions = []
         for sid, st in enumerate(strokes):
             if st["closed"]:
@@ -632,17 +663,17 @@ class Track:
                             best_d = d
                             best = (tid, idx, q)
                 if best is None:
-                    continue                        # cikmaz sokak ucu
+                    continue                        # dead-end tip
                 tid, idx, q = best
-                st["pts"][end] = q                  # uc noktayi yola yapistir
+                st["pts"][end] = q                  # snap the end point onto the road
                 junctions.append({"pos": q, "a": (sid, 0 if end == 0 else len(st["pts"]) - 1),
                                   "b": (tid, idx)})
         return junctions
 
     @staticmethod
     def _drop_unreachable(strokes, junctions):
-        """Ana devreye (kavsaklar uzerinden) hic baglanmayan yollari atar:
-        oraya ulasmak mumkun degil, sadece kafa karistirirlar."""
+        """Drops the roads that are not connected to the main circuit (through junctions):
+        it is not possible to reach them, they only cause confusion."""
         parent = list(range(len(strokes)))
 
         def find(x):
@@ -669,12 +700,12 @@ class Track:
                               "b": (remap[j["b"][0]], j["b"][1])})
         return new_strokes, new_j, len(strokes) - len(keep)
 
-    # -- katmanlar (kopru) ---------------------------------------------
+    # -- layers (bridges) ---------------------------------------------
     def _assign_layers(self, strokes, junctions):
-        """Kavsak olmayan her kesisimde SONRAKI yolu ustten gecirir."""
+        """Makes the LATER road pass over at every crossing that is not a junction."""
         jpts = [j["pos"] for j in junctions]
         self.crossings = []
-        for _ in range(6):                          # cok katli kesisimler icin tekrar
+        for _ in range(6):                          # repeat for multi-level crossings
             changed = False
             for i, a in enumerate(strokes):
                 for j, b in enumerate(strokes):
@@ -698,8 +729,8 @@ class Track:
                             cy = p1[1] + r[0] * (p2[1] - p1[1])
                             if any(math.hypot(cx - q[0], cy - q[1]) < SNAP_RADIUS * 1.4
                                    for q in jpts):
-                                continue            # kavsak, kopru degil
-                            # sonra gelen ustten gecer: ayni cizgide daha buyuk indeks
+                                continue            # junction, not a bridge
+                            # the later one passes over: larger index on the same stroke
                             if i == j:
                                 upper, u_idx, lower, l_idx = a, max(ia, ib), a, min(ia, ib)
                             else:
@@ -707,41 +738,41 @@ class Track:
                             need = lower["layer"][l_idx] + 1
                             if upper["layer"][u_idx] >= need:
                                 continue
-                            # Ust gecit bolgesi, iki yolun BIRBIRINE YAKIN kaldigi
-                            # tum bolgeyi kapsamali. Aksi halde rampa bitiminde
-                            # iki yol ayni katmanda ust uste biner ve yol daralir.
+                            # The overpass region must cover the entire area where the two roads stay CLOSE TO EACH
+                            # OTHER. Otherwise, at the end of the ramp the two roads stack on the same layer
+                            # and the road gets narrower.
                             for k in self._overlap_run(upper, u_idx, lower, l_idx):
                                 upper["layer"][k] = max(upper["layer"][k], need)
                             changed = True
                             self.crossings.append((cx, cy))
             if not changed:
                 break
-        # Katman degerleri BOSLUKLU olabilir (0, 16, 17, 18). Sirayi koruyarak
-        # ardisik hale getir (0, 1, 2, 3): davranis ayni, cizim/sorgu daha ucuz.
+        # Layer values can have GAPS (0, 16, 17, 18). Make them consecutive (0, 1, 2, 3) while
+        # keeping the order: same behaviour, cheaper drawing / querying.
         used = sorted({l for s in strokes for l in s["layer"]})
         remap = {old_l: new_l for new_l, old_l in enumerate(used)}
         for s in strokes:
             s["layer"] = [remap[l] for l in s["layer"]]
         self.max_layer = max((max(s["layer"]) for s in strokes), default=0)
 
-    OVERLAP_PAD = 4.0            # yollar 'ust uste' sayilmadan once ek bosluk (px)
-    OVERLAP_MUL = 1.12           # esik carpani: ayni katmanda yol inceltmesin (arm*0.45 kuralina uyumlu)
-    OVERLAP_MAX_LAYER = 8        # bundan fazla katman gerekirse yontem birakilir
+    OVERLAP_PAD = 4.0            # extra gap (px) before roads count as 'overlapping'
+    OVERLAP_MUL = 1.12           # threshold multiplier: so a road is not narrowed on the same layer (consistent with the arm*0.45 rule)
+    OVERLAP_MAX_LAYER = 8        # if more layers than this are needed the method is abandoned
 
     def _resolve_overlaps(self, strokes, junctions):
-        """Katmanlari SIFIRDAN, ORNEK BAZLI atar (editor pistleri icin).
+        """Assigns layers FROM SCRATCH, PER SAMPLE (for editor tracks).
 
-        Kural: iki ornek arasi mesafe < (yari_a + yari_b) * MUL + PAD ise yollar fiilen
-        ust uste biniyordur; sonra gelen ((cizgi, indeks) sirasiyla) USTTE olmalidir.
-        Tek gecisli kisit cozumu: ayni katmandaki her ust uste binen cifte icin sonraki
-        ornegin katmani bir artirilir; denge bulunana dek yinelenir. Kesisen (kopru) ve
-        paralel ust uste binen (sarmal) yollari AYNI kuralla ele alir. Kavsak yakinlari ve
-        yolun kendi komsu ornekleri sayilmaz.
+        Rule: if the distance between two samples is < (half_a + half_b) * MUL + PAD the roads
+        actually overlap; the later one (in (stroke, index) order) must be on TOP.
+        Single-pass constraint solving: for every overlapping pair on the same layer the layer of
+        the later sample is raised by one; repeated until equilibrium is found. Crossing (bridge)
+        and parallel overlapping (spiral) roads are handled by the SAME rule. Samples near
+        junctions and the road's own neighbouring samples do not count.
 
-        Eski yontem yalnizca merkez cizgi KESISIMLERINE bakiyor, kesisim bolgesini
-        'bolge yuruyusu' ile genisletip yinelemeli yukseltiyordu; 3+ halkada bu, komsu
-        orneklerde 4-3-0 gibi karisik katmanlar uretiyordu.
-        Donus: True = uygulandi; False = katman siniri asildi (mevcut katmanlar korunur)."""
+        The old method only looked at centre-line CROSSINGS and widened the crossing region
+        with a 'region walk' and raised it iteratively; with 3+ loops this produced mixed
+        layers such as 4-3-0 on neighbouring samples.
+        Returns: True = applied; False = layer limit exceeded (existing layers are kept)."""
         PAD, MUL = self.OVERLAP_PAD, self.OVERLAP_MUL
         jpts = [j["pos"] for j in junctions]
         before = [list(st["layer"]) for st in strokes]
@@ -770,7 +801,7 @@ class Track:
                     for gy in (cy - 1, cy, cy + 1):
                         for (tid, k) in grid.get((gx, gy), ()):
                             if (tid, k) <= (sid, i):
-                                continue                    # her cift bir kez
+                                continue                    # each pair once
                             other = strokes[tid]
                             q = other["pts"][k]
                             if math.hypot(p[0] - q[0], p[1] - q[1]) >= (w + other["want"][k]) * MUL + PAD:
@@ -802,7 +833,7 @@ class Track:
             if not changed:
                 break
         else:
-            ok = False                                       # dengeye ulasilamadi
+            ok = False                                       # equilibrium could not be reached
 
         if not ok:
             for sid, st in enumerate(strokes):
@@ -814,7 +845,7 @@ class Track:
         for st in strokes:
             st["layer"] = [remap[l] for l in st["layer"]]
         self.max_layer = max((max(st["layer"]) for st in strokes), default=0)
-        # HUD icin: yukselen kesintisiz bolgeleri 'kopru' say
+        # for the HUD: count the continuous raised regions as 'bridges'
         self.crossings = []
         for st in strokes:
             n = len(st["pts"])
@@ -830,8 +861,8 @@ class Track:
 
     @staticmethod
     def _overlap_run(upper, u_idx, lower, l_idx):
-        """Ust yolun, alt yola yakin kaldigi kesintisiz indeks araligi
-        (+ guvenlik payi). Kopru rampasi bu aralikta yer alir."""
+        """The continuous index range in which the upper road stays close to the lower road
+        (+ a safety margin). The bridge ramp lies within this range."""
         nu = len(upper["pts"])
         nl = len(lower["pts"])
         same = upper is lower
@@ -845,8 +876,8 @@ class Track:
                     d = abs(j - k)
                     if upper["closed"]:
                         d = min(d, nu - d)
-                    # Kendi komsulugu 'baska yol' sayilmaz: yolun genisligi kadar
-                    # ileriye/geriye giden ornekler dogal olarak yakindir.
+                    # Its own neighbourhood does not count as 'another road': samples a road-width ahead /
+                    # behind are naturally close.
                     own = int((need + lower["want"][j] + 26) / SAMPLE_SPACING) + 3
                     if d < own:
                         continue
@@ -855,9 +886,9 @@ class Track:
                     return True
             return False
 
-        # Yuruyusun ust siniri: kesisimden en fazla, iki yolun birbirinden ayrilmasi
-        # icin gereken mesafenin iki kati kadar ornek. Sikismis (sarmal) yollarda
-        # her ornek 'yakin' cikip tum yolu ust gecide cevirmesin.
+        # Upper limit of the walk: at most twice the distance needed for the two roads to separate
+        # from each other, in samples, from the crossing. So that in squeezed (spiral) roads every
+        # sample does not come out 'close' and turn the whole road into an overpass.
         max_walk = int(2.0 * (upper["want"][u_idx] + lower["want"][l_idx] + 26)
                        / SAMPLE_SPACING) + 2 * margin
         run = {u_idx}
@@ -872,7 +903,7 @@ class Track:
                 if not too_close(k):
                     break
                 run.add(k)
-        # rampanin yumusak bitmesi icin birkac ornek daha
+        # a few more samples so the ramp ends smoothly
         out = set(run)
         for k in run:
             for d in range(-margin, margin + 1):
@@ -883,9 +914,9 @@ class Track:
                     out.add(j)
         return out
 
-    # -- duvarlar -------------------------------------------------------
+    # -- walls -------------------------------------------------------
     def _offsets(self, st, strokes, junctions):
-        """Bir cizgi icin ic/dis kenar noktalarini uretir (katlanma olmadan)."""
+        """Generates the inner / outer edge points for a stroke (without folding)."""
         pts, want, closed = st["pts"], st["want"], st["closed"]
         n = len(pts)
         radii = self.curvature_radius(pts, closed)
@@ -903,14 +934,14 @@ class Track:
         jpts = [j["pos"] for j in junctions]
         sid = next(k for k, s in enumerate(strokes) if s is st)
 
-        # Bu cizgiyi baska cizgilere baglayan kavsaklar: (kendi idx, diger cizgi, diger idx)
+        # Junctions connecting this stroke to other strokes: (own idx, other stroke, other idx)
         links = []
         for j in junctions:
             if j["a"][0] == sid:
                 links.append((j["a"][1], j["b"][0], j["b"][1]))
             if j["b"][0] == sid:
                 links.append((j["b"][1], j["a"][0], j["a"][1]))
-        LINK_ZONE = 8            # kavsaktan ~190px'e kadar iki yol ic ice sayilir
+        LINK_ZONE = 8            # up to ~190 px from a junction the two roads count as intertwined
 
         def idx_gap(stroke, x, y):
             d = abs(x - y)
@@ -929,8 +960,8 @@ class Track:
             r = want[i] * 1.6 + 24
             return any(math.hypot(p[0] - q[0], p[1] - q[1]) < r for q in jpts)
 
-        # Ayni katmandaki baska yol parcalarina olan mesafe (kollar cakismasin).
-        # Farkli katman (kopru) ve kavsak yakini haric tutulur.
+        # Distance to other road pieces on the same layer (so the arms do not collide).
+        # Different layers (bridge) and the vicinity of junctions are excluded.
         others = []
         for osid, other in enumerate(strokes):
             for idx, q in enumerate(other["pts"]):
@@ -946,7 +977,7 @@ class Track:
             if not near_junction(pts[i], i):
                 for (qx, qy, qlayer, same, idx, osid) in others:
                     if qlayer != st["layer"][i]:
-                        continue                   # kopru: alt/ust serbestce yakin olabilir
+                        continue                   # bridge: lower / upper may freely be close
                     if same:
                         d = abs(idx - i)
                         if closed:
@@ -954,7 +985,7 @@ class Track:
                         if d < skip:
                             continue
                     elif links and linked(i, osid, idx):
-                        continue                   # birbirine bagli yollar: kavsak bolgesi
+                        continue                   # roads connected to each other: junction region
                     dd = math.hypot(pts[i][0] - qx, pts[i][1] - qy)
                     if dd < arm:
                         arm = dd
@@ -1009,10 +1040,9 @@ class Track:
         return inner, outer
 
     def _build_corridor_grid(self, strokes):
-        """Her cizginin merkez orneklerini izgaraya koyar (konum, yari genislik,
-        katman, cizgi id). Bir duvarin BASKA bir yolun icinde kalip kalmadigini
-        bulmak icin kullanilir."""
-        cell = 100         # >= en genis yari genislik*1.15+3 (95) -> +-1 komsu hucre yeterli
+        """Puts the centre samples of every stroke into a grid (position, half width,
+        layer, stroke id). Used to find out whether a wall lies inside ANOTHER road."""
+        cell = 100         # >= widest half width*1.15+3 (95) -> +-1 neighbouring cell is enough
         grid = {}
         for sid, st in enumerate(strokes):
             pts = st["pts"]
@@ -1020,8 +1050,8 @@ class Track:
             for i, p in enumerate(pts):
                 inward = None
                 if not st["closed"] and (i == 0 or i == n - 1):
-                    # Acik yolun ucu: koridor sadece yolun IC tarafina dogru uzanir.
-                    # Aksi halde uctaki daire, baglandigi yolun karsi duvarini da siler.
+                    # End of an open road: the corridor only extends towards the INSIDE of the road.
+                    # Otherwise the circle at the end also erases the opposite wall of the road it connects to.
                     q = pts[1] if i == 0 else pts[n - 2]
                     dx, dy = q[0] - p[0], q[1] - p[1]
                     dl = max(1e-6, math.hypot(dx, dy))
@@ -1030,9 +1060,9 @@ class Track:
                 grid.setdefault(key, []).append((p[0], p[1], st["half"][i],
                                                  st["layer"][i], sid, inward))
 
-                # Uzun segmentlerin (ornek araligi > 1.4x, orn. kavsaga yapistirilan ilk
-                # segment ~37 px) arasina sanal noktalar ekle: aksi halde iki ornek arasi
-                # 'yolun disi' sayilir ve oradaki duvar parcalari silinmeden kalir.
+                # Insert virtual points between long segments (sample spacing > 1.4x, e.g. the first segment
+                # snapped onto a junction ~37 px): otherwise the space between two samples counts as
+                # 'outside the road' and the wall pieces there are left undeleted.
                 if closed_or_next(st, i, n):
                     q = pts[(i + 1) % n]
                     L = math.hypot(q[0] - p[0], q[1] - p[1])
@@ -1050,9 +1080,9 @@ class Track:
 
     @staticmethod
     def _inside_other_road(corridor, x, y, layer, own_sid, mul=None, add=None):
-        """Nokta, ayni katmandaki BASKA bir yolun surusulebilir alaninda mi?
-        Oyleyse oradaki duvar kaldirilir: kavsak agzi acilir, birlesen yollar
-        birbirinin icine duvar ormez."""
+        """Is the point inside the drivable area of ANOTHER road on the same layer?
+        If so, the wall there is removed: the junction mouth opens, merging roads do not
+        build walls inside each other."""
         cell, grid = corridor
         if mul is None:
             mul = Track.CORRIDOR_MUL
@@ -1066,23 +1096,23 @@ class Track:
                         continue
                     if inward is not None and \
                             (x - qx) * inward[0] + (y - qy) * inward[1] < 0.0:
-                        continue                # yolun ucunun ARKASI koridor degil
+                        continue                # BEHIND the end of the road is not a corridor
                     if (x - qx) ** 2 + (y - qy) ** 2 < (qhalf * mul + add) ** 2:
                         return True
         return False
 
     def _wall_pieces(self, corridor, st, sid, i, a, b, jpts, dropped_log=None, fine=False):
-        """Bir duvar segmentini parcalara bolup her birini ayri degerlendirir;
-        baska bir yolun icinde kalan parcalar atilir, kalanlar birlestirilir.
-        fine=True: karar sinirlarinda 2 px'lik ince bolme (sizinti mühürleme icin);
-        aksi halde ~6 px (hizli, katlanma guvenligi icin)."""
+        """Splits a wall segment into pieces and evaluates each separately;
+        pieces that lie inside another road are dropped, the rest are merged.
+        fine=True: fine 2 px splitting at decision boundaries (for leak sealing);
+        otherwise ~6 px (fast, for fold safety)."""
         length = math.hypot(b[0] - a[0], b[1] - a[1])
         k = max(1, int(length / 6.0))
 
         def lerp(f):
             return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
 
-        # kaba parcalar: (baslangic_f, bitis_f, silinecek_mi)
+        # coarse pieces: (start_f, end_f, to_be_deleted)
         cells = []
         for s_ in range(k):
             f0, f1 = s_ / k, (s_ + 1) / k
@@ -1092,7 +1122,7 @@ class Track:
         if fine:
             refined = []
             for idx, (f0, f1, drop) in enumerate(cells):
-                # komsulariyla karar farkli ise sinirdadir -> 3'e bol
+                # if the decision differs from its neighbours it is on a boundary -> split into 3
                 prev_d = cells[idx - 1][2] if idx > 0 else drop
                 next_d = cells[idx + 1][2] if idx + 1 < len(cells) else drop
                 if drop == prev_d == next_d:
@@ -1121,25 +1151,25 @@ class Track:
         return pieces
 
     def _wall_dropped(self, corridor, st, sid, i, jpts, wall=None):
-        """Bu DUVAR silinecek mi (kavsak agzi / baska bir yolun icinde kaliyor)?
+        """Should this WALL be deleted (junction mouth / lying inside another road)?
 
-        Onemli: test duvarin kendi konumuna yapilir, merkez cizgiye degil.
-        Merkezi disarida kalip govdesi baska yolun icine giren duvarlar aksi
-        halde ayakta kalir ve o yolun duvarlarini keserdi."""
+        Important: the test is made at the wall's own position, not the centre line.
+        Otherwise walls whose centre is outside but whose body goes into another road
+        would remain standing and cut that road's walls."""
         if wall is None:
             px, py = st["pts"][i]
         else:
             px = (wall[0][0] + wall[1][0]) / 2.0
             py = (wall[0][1] + wall[1][1]) / 2.0
-        # Not: eskiden 'kavsaga yakin her duvar silinir' kurali vardi. Bu, ana yolun
-        # kavsagin KARSI yanindaki duvarini da siliyor ve araclarin disari sizmasina
-        # yol aciyordu. Artik sadece baska bir yolun icinde kalan parcalar silinir.
+        # Note: there used to be a rule 'every wall near a junction is deleted'. It also deleted the
+        # main road's wall on the OPPOSITE side of the junction and let cars leak outside. Now only
+        # the pieces that lie inside another road are deleted.
         return self._inside_other_road(corridor, px, py, st["layer"][i], sid)
 
     def _global_safety(self, strokes, junctions):
-        """Cizgiler ARASI katlanmayi giderir: ayni katmandaki iki duvar
-        kesisiyorsa o bolgede yollar kademeli daraltilir.
-        Kavsak agzindaki duvarlar zaten silinecegi icin hesaba katilmaz."""
+        """Removes folding BETWEEN strokes: if two walls on the same layer intersect, the roads are
+        narrowed gradually in that region. Walls at junction mouths are not taken into account
+        because they will be deleted anyway."""
         jpts = [j["pos"] for j in junctions]
         for _ in range(40):
             corridor = self._build_corridor_grid(strokes)
@@ -1181,7 +1211,7 @@ class Track:
                         checked.add((k1, k2))
                         w2 = tagged[k2]
                         if w1[2] != w2[2]:
-                            continue                  # farkli katman: kopru, sorun degil
+                            continue                  # different layer: bridge, no problem
                         if w1[3] == w2[3]:
                             n = len(strokes[w1[3]]["pts"])
                             d = abs(w1[4] - w2[4])
@@ -1222,7 +1252,7 @@ class Track:
             inner, outer = self._offsets(st, strokes, junctions)
             st["inner"], st["outer"] = inner, outer
 
-        # cizgiler arasi katlanmayi gider
+        # remove the folding between strokes
         self._global_safety(strokes, junctions)
 
         corridor = self._build_corridor_grid(strokes)
@@ -1235,8 +1265,8 @@ class Track:
 
             for i in range(last):
                 j = (i + 1) % n
-                # Katman degisen (rampa) segmentte duvar iki katmanda da bulunur:
-                # arac rampanin tam ustunde katman degistirirken duvardan sizamaz.
+                # On a segment where the layer changes (ramp) the wall exists on both layers:
+                # a car changing layer right on the ramp cannot leak through the wall.
                 layers_here = {st["layer"][i], st["layer"][j]}
                 for loop in (inner, outer):
                     dropped = []
@@ -1244,9 +1274,9 @@ class Track:
                                                       loop[i], loop[j], jpts, dropped,
                                                       fine=True):
                         for layer in layers_here:
-                            self.walls.append((pa, pb, layer))   # kavsak agzi / diger yol ici kirpildi
-                    # Cömert esikle silinen parcalar, gercekte baska bir yolun SURULEBILIR
-                    # alaninda degilse (arac oradan cikabilir) geri kapatilir: sizinti onleme.
+                            self.walls.append((pa, pb, layer))   # junction mouth / inside another road was trimmed
+                    # Pieces deleted by the generous threshold are closed up again if they are not actually inside
+                    # another road's DRIVABLE area (a car could exit there): leak prevention.
                     for (pa, pb) in dropped:
                         mx, my = (pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0
                         for layer in layers_here:
@@ -1256,7 +1286,7 @@ class Track:
                                 self.sealed_pieces += 1
 
             if not closed:
-                # kavsaga baglanmayan uc = cikmaz sokak, duvarla kapat
+                # an end not attached to a junction = dead end, close it with a wall
                 for end in (0, n - 1):
                     p = st["pts"][end]
                     if any(math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-6 for q in jpts):
@@ -1264,11 +1294,12 @@ class Track:
                     self.walls.append((inner[end], outer[end], st["layer"][end]))
 
         self.wall_grid = WallGrid(self.walls)
+        self._build_wall_arrays()
 
-    # -- rota grafigi ---------------------------------------------------
+    # -- route graph --------------------------------------------------
     def _build_route(self, strokes, junctions):
-        """Ornek noktalar uzerinde yonlu grafik kurar ve her ornek icin
-        'bitise kalan mesafe'yi hesaplar."""
+        """Builds a directed graph over the sample points and computes the
+        'distance remaining to the finish' for every sample."""
         index = {}
         nodes = []
         for sid, st in enumerate(strokes):
@@ -1276,8 +1307,8 @@ class Track:
                 index[(sid, i)] = len(nodes)
                 nodes.append((sid, i, p))
 
-        goal = len(nodes)                      # sanal bitis dugumu
-        adj_rev = [[] for _ in range(goal + 1)]   # ters kenarlar (goal'dan Dijkstra)
+        goal = len(nodes)                      # virtual finish node
+        adj_rev = [[] for _ in range(goal + 1)]   # reverse edges (Dijkstra from goal)
 
         def add(u, v, w):
             adj_rev[v].append((u, w))
@@ -1289,12 +1320,12 @@ class Track:
             if i == nmain - 1:
                 w = math.hypot(main["pts"][0][0] - main["pts"][i][0],
                                main["pts"][0][1] - main["pts"][i][1])
-                add(a, goal, w)                 # halkayi bitis cizgisinde kes
+                add(a, goal, w)                 # cut the loop at the finish line
             else:
                 b = index[(0, i + 1)]
                 w = math.hypot(main["pts"][i + 1][0] - main["pts"][i][0],
                                main["pts"][i + 1][1] - main["pts"][i][1])
-                add(a, b, w)                    # ana devre TEK YON (ileri)
+                add(a, b, w)                    # main circuit is ONE-WAY (forward)
 
         for sid, st in enumerate(strokes):
             if sid == 0:
@@ -1306,16 +1337,16 @@ class Track:
                 w = math.hypot(st["pts"][(i + 1) % n][0] - st["pts"][i][0],
                                st["pts"][(i + 1) % n][1] - st["pts"][i][1])
                 add(a, b, w)
-                add(b, a, w)                    # yan yollar cift yonlu
+                add(b, a, w)                    # side roads are two-way
 
-        for j in junctions:                     # kavsakta sifir maliyetli baglanti
+        for j in junctions:                     # zero-cost link at a junction
             a, b = index[j["a"]], index[j["b"]]
             add(a, b, 0.0)
             add(b, a, 0.0)
 
         INF = float("inf")
         dist = [INF] * (goal + 1)
-        next_hop = [None] * (goal + 1)     # rotada SIRADAKI dugum: (dugum, kenar agirligi)
+        next_hop = [None] * (goal + 1)     # NEXT node on the route: (node, edge weight)
         dist[goal] = 0.0
         pq = [(0.0, goal)]
         while pq:
@@ -1343,14 +1374,15 @@ class Track:
                 tl = max(0.001, math.hypot(tx, ty))
                 d = dist[index[(sid, i)]]
                 if d == INF:
-                    d = self.lap_length * 3      # ulasilamaz bolge
+                    d = self.lap_length * 3      # unreachable region
                 samples.append((p[0], p[1], tx / tl, ty / tl, d, st["layer"][i], sid, i))
         self.route = RouteField(samples, {sid: (len(st["pts"]), st["closed"])
                                           for sid, st in enumerate(strokes)})
 
-        # Ileri bakis hedefi: ROTA boyunca LOOKAHEAD_SAMPLES adim ilerideki nokta.
-        # Yolun ucuna gelince hedef uca kilitlenmez; kavsaktan devam eden yola gecer,
-        # cikmaz sokaktaysa yoldan disari gosterir, bitis cizgisinde basa sarar.
+        # Look-ahead target: the point LOOKAHEAD_SAMPLES steps ahead ALONG THE ROUTE.
+        # At the end of a road the target does not lock onto the end; it moves on to the road that
+        # continues from the junction, points off the road if in a dead end, and wraps to the start
+        # at the finish line.
         self.look_target = {}
         for sid, st in enumerate(strokes):
             for i, p in enumerate(st["pts"]):
@@ -1364,10 +1396,10 @@ class Track:
                         break
                     nn, w = step
                     if nn == goal:
-                        nn = index[(0, 0)]          # tur bitti: basa sar
+                        nn = index[(0, 0)]          # lap finished: wrap to the start
                     node = nn
                     if w > 1e-9:
-                        hops += 1                   # sifir maliyetli kavsak gecisi adim sayilmaz
+                        hops += 1                   # a zero-cost junction crossing does not count as a step
                 s2, i2, q = nodes[node]
                 self.look_target[(sid, i)] = q
 
@@ -1378,46 +1410,89 @@ class Track:
         self.finish_line = (main["inner"][0], main["outer"][0])
         return True
 
+    # -- sensor rays (numpy) ----------------------------------------
+    def _build_wall_arrays(self):
+        """Puts the walls into numpy arrays per layer (for the sensor rays).
+        Columns: start (x, y), direction vector (ex, ey) and bounding box."""
+        by_layer = {}
+        for (a, b, layer) in self.walls:
+            by_layer.setdefault(layer, []).append((a[0], a[1], b[0] - a[0], b[1] - a[1]))
+        self._wall_arrays = {}
+        for layer, rows in by_layer.items():
+            arr = np.array(rows, dtype=float)
+            x0, y0, ex, ey = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+            x1, y1 = x0 + ex, y0 + ey
+            self._wall_arrays[layer] = (x0, y0, ex, ey,
+                                        np.minimum(x0, x1), np.maximum(x0, x1),
+                                        np.minimum(y0, y1), np.maximum(y0, y1))
+
+    def cast_rays(self, ox, oy, angles_rad, layer, max_range):
+        """Casts rays from (ox, oy) at the given angles (radians); for every ray returns the distance
+        to the nearest wall ON THE SAME LAYER (max_range if none). The intersection formula is the
+        same as line_intersection; all ray x wall pairs are computed in one go."""
+        n_rays = len(angles_rad)
+        arrs = self._wall_arrays.get(layer)
+        if arrs is None:
+            return [max_range] * n_rays
+        x0, y0, ex, ey, xmin, xmax, ymin, ymax = arrs
+        near = ((xmax >= ox - max_range) & (xmin <= ox + max_range) &
+                (ymax >= oy - max_range) & (ymin <= oy + max_range))
+        if not near.any():
+            return [max_range] * n_rays
+        if not near.all():
+            x0, y0, ex, ey = x0[near], y0[near], ex[near], ey[near]
+        dx = np.cos(angles_rad) * max_range
+        dy = np.sin(angles_rad) * max_range
+        tx = ox - x0                                    # (M,)
+        ty = oy - y0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            den = ey[None, :] * dx[:, None] - ex[None, :] * dy[:, None]          # (S, M)
+            ua = (ex * ty - ey * tx)[None, :] / den
+            ub = (dx[:, None] * ty[None, :] - dy[:, None] * tx[None, :]) / den
+            hit = (ua >= 0.0) & (ua <= 1.0) & (ub >= 0.0) & (ub <= 1.0)         # nan -> False
+        dist = np.where(hit, ua * max_range, max_range)
+        return dist.min(axis=1).tolist()
+
     def lookahead_point(self, sid, idx, forward=True):
-        """Rotada ileride (bitise dogru) hedef nokta. `forward` eski imza icin
-        birakildi; hedef her zaman ROTAYA gore belirlenir."""
+        """Target point ahead on the route (towards the finish). `forward` is kept for the old
+        signature; the target is always determined relative to the ROUTE."""
         q = self.look_target.get((sid, idx))
         if q is not None:
             return q
         return self.strokes[sid]["pts"][idx]
 
     # ------------------------------------------------------------------
-    # Pist uretimi
+    # Track generation
     # ------------------------------------------------------------------
     @staticmethod
     def level_params(level):
-        """Seviye arttikca zorluk SUREKLI artar (eskiden seviye 11'de doyuyordu):
-        yol incelir, viraj sayisi/siddeti artar, keskin donusler (hairpin) gelir,
-        sonra kopru, ayrilan yol ve cikmaz sokaklar eklenir/cogalir."""
+        """Difficulty keeps increasing with the level (it used to saturate at level 11):
+        the road narrows, the number / severity of curves grows, sharp turns (hairpins)
+        appear, then bridges, forking roads and dead ends are added / multiplied."""
         level = max(0, int(level))
         if level <= 11:
             half = 46.0 - 2.0 * level                       # 46 -> 24
         else:
-            half = 24.0 - 0.25 * (level - 11)               # 24 -> 20 (seviye 27'de)
+            half = 24.0 - 0.25 * (level - 11)               # 24 -> 20 (at level 27)
         return {
             "half_width": max(20.0, half),
             "harmonics": min(7, 2 + level // 2),
             "amplitude": min(0.46, 0.08 + 0.022 * level),
             "width_var": min(0.38, 0.035 * level),
-            # bu seviyeden sonra izin verilen en dar viraj yaricapi (px)
+            # narrowest corner radius (px) allowed after this level
             "curve_floor": max(23.0, 28.0 - 0.4 * max(0, level - 12)),
             "kinks": 0 if level < 12 else min(4, 1 + (level - 12) // 5),
             "crossings": 1 if level >= 5 else 0,
-            # 8 sekli (kopru) ile dallanmali oval ayni pistte zorlanmaz; donusumlu gelir.
+            # a figure-8 (bridge) and a branching oval are not combined on the same track; they alternate.
             "figure8_prob": 1.0 if level in (5, 6) else (0.4 if level >= 7 else 0.0),
             "branches": min(4, (level - 6) // 2 + 1) if level >= 7 else 0,
             "dead_ends": min(3, (level - 8) // 2 + 1) if level >= 8 else 0,
         }
 
     def generate_track(self, level=0):
-        """16:9 ekrana uygun OVAL pist uretir; seviye arttikca zorlasir."""
+        """Generates an OVAL track suited to a 16:9 screen; it gets harder as the level rises."""
         p = self.level_params(level)
-        min_ok = 18.0            # arac yaricapi 7 + sensor payi: bunun altinda yol surulemez
+        min_ok = 18.0            # car radius 7 + sensor margin: a road narrower than this cannot be driven
         best = None
 
         def score():
@@ -1453,14 +1528,14 @@ class Track:
         cx, cy = self.width / 2, self.height / 2
         rx, ry = cx - 170, cy - 140
         if p.get("branches") or p.get("dead_ends"):
-            rx, ry = rx * 0.9, ry * 0.88      # yan yollara ic bolgede yer ac
+            rx, ry = rx * 0.9, ry * 0.88      # make room for side roads in the inner region
         n = 76
         ts = [2 * math.pi * i / n for i in range(n)]
 
         if figure8:
-            # 8 seklinde: kendi kendini keser -> ust gecit otomatik olusur
+            # in a figure-8: it crosses itself -> the overpass forms automatically
             twist = random.uniform(0.75, 1.0)
-            # Seviye arttikca 8'in kollari dalgalanir (daha keskin ve duzensiz virajlar).
+            # As the level rises the arms of the 8 wobble (sharper and more irregular curves).
             wob = min(0.16, max(0.0, 0.012 * (p["harmonics"] - 3) + 0.006 * max(0, p["kinks"] * 2)
                                 + 0.05 * min(1.0, p["amplitude"] / 0.46)))
             if p["amplitude"] < 0.2:
@@ -1475,13 +1550,13 @@ class Track:
             if random.random() < 0.5:
                 pts = [(x, cy + (cy - y)) for x, y in pts]
         else:
-            # Rastgele harmonikler: her seferinde farkli sekil (sabit 4 varyant degil)
+            # Random harmonics: a different shape every time (not 4 fixed variants)
             ks = random.sample(range(2, 9), p["harmonics"])
             weights = [random.uniform(0.55, 1.0) / math.sqrt(k) for k in ks]
             tot = sum(weights)
             comps = [(k, p["amplitude"] * w / tot, random.uniform(0, 2 * math.pi))
                      for k, w in zip(ks, weights)]
-            # Keskin donusler: dar acisal genislikte radyal cukur/tumsek (hairpin benzeri)
+            # Sharp turns: a radial dip / bump over a narrow angular width (hairpin-like)
             kinks = []
             for _ in range(p.get("kinks", 0)):
                 kinks.append((random.uniform(0, 2 * math.pi), random.uniform(0.10, 0.17),
@@ -1508,7 +1583,7 @@ class Track:
         radii = self.curvature_radius(pts)
         cands = range(n)
         if figure8:
-            # kesisim (kopru) merkezde: baslangic/bitis cizgisi kopru ustunde olmasin
+            # the crossing (bridge) is in the centre: the start / finish line must not be on the bridge
             far = [i for i in range(n)
                    if math.hypot(pts[i][0] - cx, pts[i][1] - cy) > 0.45 * rx]
             cands = far or range(n)
@@ -1518,7 +1593,7 @@ class Track:
 
         strokes = [{"points": pts, "widths": widths, "closed": True}]
         if figure8:
-            p = dict(p, branches=0)        # 8 sekli: kesisim zaten kopru, sadece cikmaz eklenir
+            p = dict(p, branches=0)        # figure-8: the crossing is already a bridge, only dead ends are added
 
         def normal_at(i):
             a, b = pts[(i - 1) % n], pts[(i + 1) % n]
@@ -1527,30 +1602,30 @@ class Track:
             return (-ty / tl, tx / tl)
 
         def inward_sign(i):
-            """Pistin ic tarafina bakan normal isareti."""
+            """Sign of the normal facing the inside of the track."""
             nx, ny = normal_at(i)
             return 1.0 if (cx - pts[i][0]) * nx + (cy - pts[i][1]) * ny > 0 else -1.0
 
-        used = []           # kullanilan indeks araliklari (cakismasin)
+        used = []           # index ranges already used (so they do not overlap)
 
         def clear_of_all(new_pts, clearance, skip_head=1):
-            """Yeni kol, mevcut yollara (baglandigi uc haric) yeterince uzak mi?"""
+            """Is the new arm far enough from the existing roads (except its connected end)?"""
             for si, s in enumerate(strokes):
                 for q in s["points"]:
                     for k, pnt in enumerate(new_pts):
                         if k < skip_head and si == 0:
-                            continue      # ana yola degdigi uc noktasi normal
+                            continue      # the end point touching the main road is normal
                         if math.hypot(pnt[0] - q[0], pnt[1] - q[1]) < clearance:
-                            # baglanti ucunun yakin cevresi serbest
+                            # the immediate surroundings of the connection end are free
                             if k < skip_head + 2 and si == 0:
                                 continue
                             return False
             return True
 
         def free_range(span):
-            """Dal/cikmaz sokak icin bos bir aralik sec. Baslangic-bitis cizgisinin
-            (indeks 0) cevresi YASAK: oraya dal konursa arac cizgiyi kesen kucuk bir
-            U-donusuyle turu bitirebilir (turun neredeyse tamami atlanir)."""
+            """Choose a free range for the branch / dead end. The surroundings of the start-finish line
+            (index 0) are FORBIDDEN: if a branch is placed there a car could finish the lap with a
+            small U-turn across the line (almost the whole lap would be skipped)."""
             margin = 8
             hi = n - span - margin
             if hi <= margin:
@@ -1558,7 +1633,7 @@ class Track:
             for _ in range(60):
                 i = random.randrange(margin, hi)
                 if figure8:
-                    # kopru merkezde: kavsak koprunun rampasina denk gelmesin
+                    # bridge in the centre: a junction must not coincide with the bridge ramp
                     if any(math.hypot(pts[(i + k) % n][0] - cx, pts[(i + k) % n][1] - cy) < 0.6 * rx
                            for k in range(0, span + 1)):
                         continue
@@ -1568,8 +1643,8 @@ class Track:
                     return i
             return None
 
-        # Ayrilan/birlesen yol: ana yolun bir bolumunu ice dogru oteleyerek
-        # ikinci bir guzergah olustur. Uclar ana yola degdigi icin kavsak olur.
+        # Forking / merging road: create a second route by offsetting a section of the main
+        # road inwards. Since the ends touch the main road they become junctions.
         for _ in range(p["branches"]):
             span = random.randint(max(6, n // 10), max(8, n // 6))
             i = free_range(span)
@@ -1577,8 +1652,8 @@ class Track:
                 break
             bw = max(20.0, p["half_width"] * random.uniform(0.7, 0.95))
             push = (widths[i % n] + bw) * random.uniform(1.7, 2.3)
-            # Ayrilma profili: uclarda SABIT ACIYLA ayrilir (kisa rampa), ortada
-            # tam otelenmis gider. Sig acili uzun paralel bolge olusmaz.
+            # Fork profile: at the ends it diverges at a FIXED ANGLE (short ramp), in the middle it
+            # runs fully offset. No long shallow-angle parallel region forms.
             ramp = max(2, int(110.0 / SAMPLE_SPACING))
 
             def make_side(flip):
@@ -1594,13 +1669,13 @@ class Track:
                 return out
 
             placed = False
-            for flip in (1.0, -1.0):        # ic taraf olmazsa dis tarafi dene
+            for flip in (1.0, -1.0):        # if the inner side fails, try the outer side
                 sub = make_side(flip)
                 if not all(60 < q[0] < self.width - 60 and 60 < q[1] < self.height - 60
                            for q in sub):
-                    continue                # ekran disina tasmasin
-                # Sadece ana yola paralel giden ORTA bolum kontrol edilir;
-                # ayrilma rampasinin ana yola yakin olmasi dogaldir.
+                    continue                # must not spill off the screen
+                # Only the MIDDLE section running parallel to the main road is checked;
+                # it is natural for the fork ramp to be close to the main road.
                 body = sub[ramp + 1:len(sub) - ramp - 1]
                 if body and not clear_of_all(body, clearance=bw + p["half_width"] + 14,
                                              skip_head=0):
@@ -1611,7 +1686,7 @@ class Track:
             if not placed:
                 continue
 
-        # Cikmaz sokak: ana yoldan ice dogru cikan, hicbir yere varmayan kisa kol
+        # Dead end: a short arm leaving the main road inwards that goes nowhere
         for _ in range(p["dead_ends"]):
             span = 5
             i = free_range(span)
@@ -1625,7 +1700,7 @@ class Track:
             for attempt in range(8):
                 LL = L * (1.0 - 0.1 * attempt)
                 bend_dir = random.choice([-1, 1])
-                sgn = sg * (1.0 if attempt % 2 == 0 else -1.0)   # iki tarafi da dene
+                sgn = sg * (1.0 if attempt % 2 == 0 else -1.0)   # try both sides
                 spur = [pts[i]]
                 for k in (0.35, 0.7, 1.0):
                     bend = math.sin(k * 2.2) * 40 * bend_dir
@@ -1635,7 +1710,7 @@ class Track:
                 if not all(60 < q[0] < self.width - 60 and 60 < q[1] < self.height - 60
                            for q in spur):
                     continue
-                # kolun govdesi baska bir yola girmemeli
+                # the body of the arm must not enter another road
                 if clear_of_all(spur, clearance=dw + p["half_width"] + 22, skip_head=1):
                     strokes.append({"points": spur, "width": dw, "closed": False})
                     placed = True
@@ -1647,19 +1722,19 @@ class Track:
 
     # ------------------------------------------------------------------
     def add_skidmark(self, p1, p2, layer=0):
-        """Tekerlek izi efekti kaldirildi; eski cagrilar bozulmasin diye bos birakildi."""
+        """The skid-mark effect was removed; left empty so old calls do not break."""
         return
 
     def _build_wall_visuals(self):
-        """Duvarlari uc uca zincirleyip Chaikin ile yumusatir. SADECE CIZIM icindir:
-        carpisma/sensor/rota ayni (kaba) duvarlari kullanmaya devam eder, boylece
-        fizik ve sizinti denetimleri degismez. Kavsak agizlarindaki sivri disler ve
-        kose kirikliklari gorsel olarak yuvarlanir."""
+        """Chains the walls end to end and smooths them with Chaikin. FOR DRAWING ONLY:
+        collision / sensors / route keep using the same (coarse) walls, so physics and
+        leak checks do not change. Sharp teeth and corner chips at junction mouths are
+        visually rounded."""
         key = lambda p: (round(p[0], 1), round(p[1], 1))
         by_layer = {}
         for w in self.walls:
             by_layer.setdefault(w[2], []).append(w)
-        self._wall_lines = []          # (katman, noktalar, kapali_mi)
+        self._wall_lines = []          # (layer, points, is_closed)
         for layer, ws in by_layer.items():
             adj = {}
             for i, (a, b, _) in enumerate(ws):
@@ -1672,12 +1747,12 @@ class Track:
                 used.add(i0)
                 a0, b0, _ = ws[i0]
                 chain = [a0, b0]
-                # ileri uzat
+                # extend forward
                 for direction in (1, 0):
                     while True:
                         end = chain[-1] if direction == 1 else chain[0]
                         cand = [j for j in adj.get(key(end), []) if j not in used]
-                        # sadece 2 duvarin bulustugu (dallanmasiz) noktalarda ilerle
+                        # only advance at points where exactly 2 walls meet (no branching)
                         if len(adj.get(key(end), [])) != 2 or not cand:
                             break
                         j = cand[0]
@@ -1696,20 +1771,20 @@ class Track:
                                           chain[k + 1][1] - chain[k][1])
                                for k in range(len(chain) - 1))
                     if clen < 26.0:
-                        continue          # kavsak agzindaki kucuk duvar artigi: sadece CIZIMDEN cikar
+                        continue          # small wall remnant at a junction mouth: only removed from the DRAWING
                 self._wall_lines.append([layer, chain, closed])
 
-        # Kavsak agzinda yakin duran serbest zincir uclarini tek noktada bulustur:
-        # iki yolun duvari birbirini gecip disler/centikler birakiyordu.
+        # At a junction mouth, merge free chain ends that lie close together into a single point:
+        # the walls of two roads used to cross each other and leave teeth / spikes.
         JOIN = 26.0
-        ends = []                       # (zincir idx, bas(0)/son(-1), nokta)
+        ends = []                       # (chain idx, start(0)/end(-1), point)
         for ci, (lay, chain, closed) in enumerate(self._wall_lines):
             if closed or len(chain) < 2:
                 continue
             ends.append((ci, 0, chain[0]))
             ends.append((ci, -1, chain[-1]))
         taken = set()
-        corners = []                    # birlestirilen kose: (zincir, uc, zincir, uc, nokta)
+        corners = []                    # merged corner: (chain, end, chain, end, point)
         for x in range(len(ends)):
             if x in taken:
                 continue
@@ -1722,7 +1797,7 @@ class Track:
                 if cj == ci or self._wall_lines[cj][0] != self._wall_lines[ci][0]:
                     continue
                 d = math.hypot(p[0] - q[0], p[1] - q[1])
-                if 0.5 < d < bd:            # ayni nokta zaten bagli demektir
+                if 0.5 < d < bd:            # means the same point is already connected
                     bd, best = d, y
             if best is None:
                 continue
@@ -1734,13 +1809,13 @@ class Track:
             self._wall_lines[cj][1][ej] = mid
             corners.append((ci, ei, cj, ej, mid))
 
-        # KOSE YUVARLAMA: birlesen iki zincirin uclarindan R px geri gel, bu iki
-        # nokta arasini kontrol noktasi kose olan bir egriyle (kuadratik Bezier) bagla.
-        # Boylece iki yolun duvari sivri bir 'V' yerine yuvarlak bir kavisle birlesir.
+        # CORNER ROUNDING: go back R px from the ends of the two joining chains and connect the
+        # two points with a curve (quadratic Bezier) whose control point is the corner. This way the
+        # walls of two roads join with a round curve instead of a sharp 'V'.
         ROUND_R = 15.0
 
         def point_back(chain, end_i, dist):
-            """Zincirin ucundan `dist` px iceriye giden nokta ve ona kadar olan indeks."""
+            """The point `dist` px inside from the chain end, and the index up to it."""
             if end_i == 0:
                 seq = list(range(0, len(chain)))
             else:
@@ -1762,7 +1837,7 @@ class Track:
             pb, b0, b1 = point_back(B, 0 if ej == 0 else -1, ROUND_R)
             if pa is None or pb is None:
                 continue
-            # kirpma: uctaki noktalari at, yerine yuvarlama baslangic noktasini koy
+            # trimming: drop the points at the end, put the rounding start point in their place
             if ei == 0:
                 del A[0:a1]
                 A.insert(0, pa)
@@ -1782,15 +1857,15 @@ class Track:
                             (1 - t_) ** 2 * pa[1] + 2 * (1 - t_) * t_ * mid[1] + t_ ** 2 * pb[1]))
             self._wall_lines.append([self._wall_lines[ci][0], [pa] + arc + [pb], False])
 
-        # Sonra yumusat (uc noktalar sabit kalir: Chaikin acik zincirde uclari korur)
+        # Then smooth (end points stay fixed: Chaikin preserves the ends of an open chain)
         for item in self._wall_lines:
             lay, chain, closed = item
             item[1] = self.smooth_points(chain, 2, closed) if len(chain) >= 3 else chain
         self._wall_lines = [tuple(it) for it in self._wall_lines]
 
     def _build_road_mask(self):
-        """Koprunun (ust katman) kapladigi alani bir kez cizip maske olarak saklar.
-        Alt katmandaki araclarin kopru altinda gorunmemesi icin kullanilir."""
+        """Draws the area covered by a bridge (upper layer) once and stores it as a mask.
+        Used so that cars on the lower layer are not visible under the bridge."""
         self._deck_polys = []
         for inner, outer, layers, closed in self.edges:
             n = len(inner)
@@ -1802,7 +1877,7 @@ class Track:
                 self._deck_polys.append(([inner[i], outer[i], outer[j], inner[j]], layers[i]))
 
     def on_deck(self, x, y, layer):
-        """(x, y) noktasi, verilen katmandan DAHA UST bir kopru katmaninin altinda mi?"""
+        """Is the point (x, y) under a bridge layer that is HIGHER than the given layer?"""
         for poly, lay in self._deck_polys:
             if lay <= layer:
                 continue
@@ -1810,7 +1885,7 @@ class Track:
             ys = [p[1] for p in poly]
             if x < min(xs) or x > max(xs) or y < min(ys) or y > max(ys):
                 continue
-            # nokta-poligon (dortgen) testi
+            # point-in-polygon (quadrilateral) test
             inside = False
             k = len(poly) - 1
             for m in range(len(poly)):
@@ -1825,13 +1900,13 @@ class Track:
 
     ROAD_COL = (32, 35, 42)
     BG_COL = (20, 22, 28)
-    SUPER = 2                  # onbellek 2 kat buyuk cizilip kucultulur (kenar yumusatma)
+    SUPER = 2                  # the cache is drawn 2x larger and scaled down (anti-aliasing)
 
     def _render_layer_cache(self):
-        """Her katmani BIR KEZ 2x cozunurlukte cizip smoothscale ile kucultur.
-        Katman 0 opak (arka plan dahil); ust katmanlar seffaf ve sadece kapladiklari
-        dikdortgenle saklanir. Boylece duvarlar yumusak (kenar yumusatmali) gorunur ve
-        kare basina sadece hazir yuzeyler blit edilir."""
+        """Draws every layer ONCE at 2x resolution and shrinks it with smoothscale.
+        Layer 0 is opaque (including the background); upper layers are transparent and are
+        stored only as the rectangle they cover. This way the walls look smooth
+        (anti-aliased) and only ready-made surfaces are blitted every frame."""
         S = self.SUPER
         W, H = self.width, self.height
         self._layer_cache = []
@@ -1841,7 +1916,7 @@ class Track:
                 big.fill(self.BG_COL)
             else:
                 big = pygame.Surface((W * S, H * S), pygame.SRCALPHA)
-                big.fill(self.ROAD_COL + (0,))    # seffaf ama yol rengi: kenarda siyah halka olusmaz
+                big.fill(self.ROAD_COL + (0,))    # transparent but road-coloured: no black ring forms at the edge
             for inner, outer, layers, closed in self.edges:
                 n = len(inner)
                 last = n if closed else n - 1
@@ -1859,7 +1934,7 @@ class Track:
                     continue
                 sp = [(x * S, y * S) for x, y in pts]
                 pygame.draw.lines(big, col, closed, sp, 3 * S)
-                for p in sp:                               # yuvarlak eklemler
+                for p in sp:                               # round joints
                     pygame.draw.circle(big, col, (int(p[0]), int(p[1])), int(1.5 * S))
             small = pygame.transform.smoothscale(big, (W, H))
             if layer == 0:
@@ -1873,9 +1948,9 @@ class Track:
             del big
 
     def draw(self, surface, cars=None):
-        """Katmanlar onbellekten cizilir; `cars` verilirse her katmanin araclari O
-        KATMANIN yuzeyinden hemen sonra cizilir: ustteki kopru alttaki araci dogal
-        olarak orter (kismi ortme dahil), nokta-icinde testi gerekmez."""
+        """Layers are drawn from the cache; if `cars` is given, the cars of every layer are drawn
+        right after THAT LAYER's surface: an upper bridge naturally covers a car beneath it
+        (including partial covering), no point-inside test is needed."""
         if self._layer_cache is None:
             self._render_layer_cache()
         for layer, (img, pos) in enumerate(self._layer_cache):

@@ -1,8 +1,10 @@
 import math
 import random
+
+import numpy as np
 import pygame
 from ai import NeuralNetwork, HIDDEN_SIZE
-from track import line_intersection, segments_intersect
+from track import segments_intersect
 
 SENSOR_RANGE = 450.0
 MIN_SENSORS = 7
@@ -11,8 +13,8 @@ DEFAULT_SENSORS = 15
 
 
 def sensor_angles(count):
-    """Sensor acilari: on tarafa yogun, -75..+75 derece arasinda simetrik.
-    7 sensor icin eski dizi ([-75,-45,-20,0,20,45,75]) birebir korunur."""
+    """Sensor angles: dense towards the front, symmetric within -75..+75 degrees.
+    For 7 sensors the old array ([-75,-45,-20,0,20,45,75]) is kept exactly."""
     count = max(MIN_SENSORS, min(MAX_SENSORS, int(count)))
     if count == 7:
         return [-75, -45, -20, 0, 20, 45, 75]
@@ -20,7 +22,7 @@ def sensor_angles(count):
     out = []
     for k in range(1, half + 1):
         f = k / half
-        out.append(75.0 * (f ** 1.35))       # merkeze yakin sik, kenarda seyrek
+        out.append(75.0 * (f ** 1.35))       # dense near the centre, sparse at the edges
     angles = [-a for a in reversed(out)]
     if count % 2 == 1:
         angles.append(0.0)
@@ -29,16 +31,16 @@ def sensor_angles(count):
 
 
 SENSOR_ANGLES = sensor_angles(DEFAULT_SENSORS)
-STALL_LIMIT = 200          # bu kadar adim ANLAMLI ilerleme olmazsa arac elenir
-MIN_PROGRESS_GAIN = 30.0   # sayaci sifirlamak icin gereken en az ilerleme (px)
-MAX_ROUTE_JUMP = 220.0     # tek adimda kabul edilen max ilerleme (kisayol istismarini engeller)
-ROUTE_SKIP_MIN = 60.0      # tek adimda bu kadar mesafe SICRAMASI = rota atlamasi (kestirme girisi/cikisi).
-                           # Aracin adim basi hizi <= ~13 px oldugundan normal surusle olusmaz.
+STALL_LIMIT = 200          # a car is eliminated after this many steps without MEANINGFUL progress
+MIN_PROGRESS_GAIN = 30.0   # minimum progress (px) needed to reset the stall counter
+MAX_ROUTE_JUMP = 220.0     # maximum progress accepted in one step (prevents shortcut exploitation)
+ROUTE_SKIP_MIN = 60.0      # a distance JUMP this large in one step = route skip (entering / leaving a shortcut).
+                           # Cannot happen in normal driving: the car moves <= ~13 px per step.
 
 
 class Car:
     def __init__(self, start_pos, start_angle, brain=None, grid_index=0,
-                 sensor_count=DEFAULT_SENSORS):
+                 sensor_count=DEFAULT_SENSORS, hidden_size=HIDDEN_SIZE):
         self.x = float(start_pos[0])
         self.y = float(start_pos[1])
 
@@ -54,28 +56,29 @@ class Car:
         self.fitness = 0.0
         self.drift_score = 0.0
         self.laps_completed = 0
-        self.lap_event = False         # bu adimda tur tamamladi mi (tur elemesi icin)
-        self.culled = False            # tur geride kaldigi icin elendi mi
+        self.lap_event = False         # did the car complete a lap this step (used for lap culling)
+        self.culled = False            # was it eliminated for falling a lap behind
         self.time_alive = 0
 
-        self.layer = 0                 # 0 = zemin, 1+ = kopru ustu
-        self.route_prev = None         # (yol id, ornek idx): kopruda yol karismasin
-        self.route_progress = 0.0      # bu turda kat edilen rota mesafesi
+        self.layer = 0                 # 0 = ground, 1+ = on a bridge
+        self.route_prev = None         # (road id, sample idx): keeps roads from being confused on bridges
+        self.route_progress = 0.0      # route distance covered in the current lap
         self.total_progress = 0.0
         self.stall_timer = 0
         self.stall_mark = 0.0
-        self.prev_dist = None          # onceki adimdaki 'bitise kalan mesafe'
-        self.local_mark = None         # rota atlamasindan sonra yerel ilerleme referansi
-        self.skip_armed = False        # kestirmenin uzun kolunda mi (en yuksek ilerlemenin altinda)
+        self.prev_dist = None          # 'distance to the finish' at the previous step
+        self.local_mark = None         # local progress reference after a route skip
+        self.skip_armed = False        # on the long arm of a shortcut (below the highest progress)?
 
         self.sensor_count = max(MIN_SENSORS, min(MAX_SENSORS, int(sensor_count)))
         self.sensor_angles = sensor_angles(self.sensor_count)
+        self._sensor_offsets = np.radians(self.sensor_angles)   # ray angles (rad), not recomputed every step
         self.sensor_distances = [SENSOR_RANGE] * self.sensor_count
         need = self.sensor_count + 3
         if brain is None:
-            brain = NeuralNetwork(input_size=need)
-        elif brain.input_size != need or brain.hidden_size != HIDDEN_SIZE:
-            brain = brain.resized(need, HIDDEN_SIZE)   # ogrenilmis agirliklari koru
+            brain = NeuralNetwork(input_size=need, hidden_size=hidden_size)
+        elif brain.input_size != need or brain.hidden_size != hidden_size:
+            brain = brain.resized(need, hidden_size)   # keep the learned weights
         self.brain = brain
         self.prev_pos = (self.x, self.y)
         self.color = (random.randint(50, 255), random.randint(100, 255),
@@ -86,13 +89,14 @@ class Car:
         if not self.alive:
             return
 
+        first_step = (self.time_alive == 0)
         self.lap_event = False
         self.time_alive += 1
         self.stall_timer += 1
         self.prev_pos = (self.x, self.y)
         rad_heading = math.radians(self.angle)
 
-        # 1. Rota sorgusu: hangi yoldayiz, hangi katmandayiz, bitise ne kadar var
+        # 1. Route query: which road are we on, which layer, how far to the finish
         sample = track.route.nearest(self.x, self.y, rad_heading, self.route_prev)
         if sample is None:
             self.alive = False
@@ -100,37 +104,38 @@ class Car:
         sx, sy, tx, ty, dist_to_goal, layer, sid, idx = sample
         self.layer = layer
         self.route_prev = (sid, idx)
+        if first_step:
+            self.cast_sensors(track)      # sensors at spawn time: the first decision must not be blind
 
-        # Yol yonu ile aracin yonu ayni mi (ileri bakis icin)
-        forward = (tx * math.cos(rad_heading) + ty * math.sin(rad_heading)) >= 0
-        look = track.lookahead_point(sid, idx, forward)
+        # Look-ahead target point along the route (towards the finish)
+        look = track.lookahead_point(sid, idx)
 
         angle_to_target = math.degrees(math.atan2(look[1] - self.y, look[0] - self.x))
         angle_diff = (angle_to_target - self.angle + 180) % 360 - 180
         norm_angle_diff = angle_diff / 180.0
 
-        # 2. YSA girdileri (10 girdi - eski beyinlerle ayni boyut)
+        # 2. NN inputs: [sensors..., speed, slip, angle_diff] (sensor_count + 3 inputs)
         norm_sensors = [d / SENSOR_RANGE for d in self.sensor_distances]
         norm_speed = min(1.0, self.speed / 12.0)
         norm_slip = self.slip_angle / math.pi
         inputs = norm_sensors + [norm_speed, norm_slip, norm_angle_diff]
         raw_steering, raw_throttle = self.brain.forward(inputs)
 
-        # Evrimlesen hiz siniri: ileri gaz bu degeri asamaz (geri vites/fren serbest).
+        # Evolving speed limit: forward throttle cannot exceed it (reverse / brake stay free).
         cap = getattr(self.brain, "speed_cap", 1.0)
         if raw_throttle > cap:
             raw_throttle = cap
         self.steering = raw_steering
         self.throttle = raw_throttle
 
-        # 3. Fizik - artik GERI VITES var (cikmaz sokaktan cikabilmek icin).
-        #    Dusuk hizda direksiyon zayiflar, yerinde donup kacamaz.
+        # 3. Physics - there is now a REVERSE gear (to get out of dead ends).
+        # At low speed the steering weakens, so the car cannot spin in place to escape.
         steer_gain = 4.5 * min(1.0, 0.35 + self.speed / 6.0)
         self.angle += self.steering * steer_gain
 
-        # Ileri giderken hafif rolanti surunmesi var (arac hic kimildamadan
-        # bos yere hayatta kalmasin). Gercek geri vites ancak belirgin negatif
-        # gazda devreye girer - cikmaz sokaktan geri cikabilmek icin.
+        # While driving forward there is a slight idle creep (so a car cannot stay alive
+        # without moving at all). Real reverse only engages at clearly negative
+        # throttle - to be able to back out of a dead end.
         if self.throttle < -0.35:
             accel = (self.throttle + 0.35) * 0.33
         else:
@@ -150,7 +155,7 @@ class Car:
         lateral_grip = 0.09 if is_drifting else 0.26
         longitudinal_grip = 0.965
 
-        # kayma yonu: geri giderken de dogru eksende tutulur
+        # slip direction: also kept on the correct axis when driving backwards
         sign = 1.0 if abs(self.slip_angle) < math.pi / 2 else -1.0
         target_vx = math.cos(rad) * current_speed * sign
         target_vy = math.sin(rad) * current_speed * sign
@@ -165,10 +170,10 @@ class Car:
         self.y += self.vy
 
         if is_drifting:
-            # Gorsel efekt yok; drift puani fitness icin hesaplanmaya devam eder.
+            # No visual effect; the drift score is still computed for fitness.
             self.drift_score += (abs(self.slip_angle) * self.speed) * 1.0
 
-        # 4. Duvar carpismasi - SADECE kendi katmanindaki duvarlar
+        # 4. Wall collision - ONLY walls on the car's own layer
         new_pos = (self.x, self.y)
         for w in track.wall_grid.query(self.prev_pos, new_pos):
             if w[2] != self.layer:
@@ -177,12 +182,12 @@ class Car:
                 self.alive = False
                 return
 
-        self.cast_sensors(track.wall_grid)
+        self.cast_sensors(track)
         if min(self.sensor_distances) < 8.0:
             self.alive = False
             return
 
-        # 5. Bitis cizgisi ve tur sayimi (sadece ileri yonde gecerse sayilir)
+        # 5. Finish line and lap counting (counts only when crossed in the forward direction)
         if track.finish_line and segments_intersect(self.prev_pos, new_pos,
                                                     track.finish_line[0],
                                                     track.finish_line[1]):
@@ -199,9 +204,9 @@ class Car:
                     self.stall_mark = 0.0
                     self.stall_timer = 0
 
-        # 6. Ilerleme: "bitise kalan mesafenin azalmasi".
-        #    Cikmaz sokakta kalan mesafe artar -> odul yok.
-        #    Ayrilan yollarda kisa olan daha hizli odul verir.
+        # 6. Progress: "decrease of the distance remaining to the finish".
+        # In a dead end the remaining distance grows -> no reward.
+        # On forking roads the shorter one pays off faster.
         route_now = track.lap_length - dist_to_goal
         if route_now > self.route_progress and (route_now - self.route_progress) < MAX_ROUTE_JUMP:
             gained = route_now - self.stall_mark
@@ -210,21 +215,21 @@ class Car:
                 self.stall_mark = route_now
                 self.stall_timer = 0
 
-        # 6b. Rota atlamasi (kestirme): kestirmenin girisinde 'bitise kalan mesafe' tek
-        #     adimda kestirme kazanci kadar SICRAR; kestirmeyi kullanmayan arac, eski en
-        #     yuksek ilerlemesini gecene kadar 'ilerlemiyor' gorunur ve stall sayaciyla
-        #     yolun ortasinda olurdu. Sicrama gorulunce yerel bir referans kurulur: arac
-        #     bu referanstan ileri dogru GERCEKTEN ilerlerse (>= MIN_PROGRESS_GAIN) sayac
-        #     sifirlanir. Geri/ileri sallanarak sayaci sifirlamak mumkun degildir
-        #     (referans sicramada yeniden kurulur, geri gitmek ilerleme sayilmaz).
+        # 6b. Route skip (shortcut): at a shortcut entrance the 'distance to the finish' JUMPS
+        # by the shortcut's gain in a single step; a car that does not use the shortcut would
+        # look 'stalled' until it passes its old highest progress and be killed by the stall
+        # counter in the middle of the road. When a jump is seen, a local reference is set up:
+        # if the car TRULY advances forward from this reference (>= MIN_PROGRESS_GAIN) the
+        # counter is reset. Rocking back and forth cannot reset the counter (the reference
+        # is re-established at the jump, and going backwards does not count as progress).
         if self.prev_dist is not None:
             d = self.prev_dist - dist_to_goal
             if abs(d) >= ROUTE_SKIP_MIN and abs(d) < 0.6 * track.lap_length:
                 self.local_mark = route_now
-                self.skip_armed = d < 0                 # mesafe artti: kestirmeyi atladik
+                self.skip_armed = d < 0                 # distance grew: we skipped the shortcut
             elif self.skip_armed:
                 if route_now >= self.route_progress:
-                    self.skip_armed = False             # eski en yuksege yetisti: normal kural
+                    self.skip_armed = False             # reached the old highest progress: normal rule again
                     self.local_mark = None
                 elif self.local_mark is not None and \
                         route_now - self.local_mark >= MIN_PROGRESS_GAIN:
@@ -239,27 +244,17 @@ class Car:
             return
 
     # ------------------------------------------------------------------
-    def cast_sensors(self, wall_grid):
-        origin = (self.x, self.y)
-        for idx, s_angle in enumerate(self.sensor_angles):
-            rad = math.radians(self.angle + s_angle)
-            ray_end = (self.x + math.cos(rad) * SENSOR_RANGE,
-                       self.y + math.sin(rad) * SENSOR_RANGE)
-
-            min_dist = SENSOR_RANGE
-            for w in wall_grid.query(origin, ray_end):
-                if w[2] != self.layer:
-                    continue          # kopru: diger katmanin duvarlari gorunmez
-                dist = line_intersection(origin, ray_end, w[0], w[1])
-                if dist is not None and dist < min_dist:
-                    min_dist = dist
-
-            self.sensor_distances[idx] = min_dist
+    def cast_sensors(self, track):
+        """Casts all sensor rays at once (numpy). Only walls on the car's OWN layer
+        are seen (bridge: walls of the other layer are invisible)."""
+        angles = math.radians(self.angle) + self._sensor_offsets
+        self.sensor_distances = track.cast_rays(self.x, self.y, angles,
+                                                self.layer, SENSOR_RANGE)
 
     def draw(self, surface, track=None):
         if not self.alive:
             return
-        # Kopru altinda kalma gorunurlugu artik Track.draw(cars=...) cizim sirasiyla cozuluyor.
+        # Visibility under bridges is now handled by the draw order of Track.draw(cars=...).
 
         rad = math.radians(self.angle)
         color = (255, 140, 0) if abs(self.slip_angle) > 0.35 else self.color
