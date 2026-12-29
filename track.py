@@ -644,9 +644,40 @@ class Track:
         return False
 
     # -- junctions ------------------------------------------------------
+    @staticmethod
+    def _remove_hook(strokes, sid, end):
+        """A road started / finished a bit PAST the target road's centre line would,
+        after snapping, go back on itself. Deletes the samples that cause this turn."""
+        st = strokes[sid]
+        pts = st["pts"]
+        p = pts[end]
+        own_end = 0 if end == 0 else len(pts) - 1
+        near = [q for tid, o in enumerate(strokes) for i, q in enumerate(o["pts"])
+                if not (tid == sid and abs(i - own_end) < 4)]
+        if not near:
+            return
+        q = min(near, key=lambda c: math.hypot(p[0] - c[0], p[1] - c[1]))
+        if math.hypot(p[0] - q[0], p[1] - q[1]) >= SNAP_RADIUS:
+            return                              # this end will not become a junction
+        a, b = (1, 2) if end == 0 else (-2, -3)
+        while len(pts) > 3:
+            ux, uy = pts[a][0] - q[0], pts[a][1] - q[1]
+            vx, vy = pts[b][0] - pts[a][0], pts[b][1] - pts[a][1]
+            lu, lv = math.hypot(ux, uy), math.hypot(vx, vy)
+            if lu >= 8.0 and ux * vx + uy * vy >= 0.3 * lu * lv:
+                break                           # smooth enough (turn below ~72 degrees)
+            for key in ("pts", "want", "layer"):
+                del st[key][a]
+
     def _link_junctions(self, strokes):
         """Attaches the ends of open strokes to a nearby road (junction)."""
         junctions = []
+        # 1) Remove hooks first (before any junction stores a sample index).
+        for sid, st in enumerate(strokes):
+            if not st["closed"]:
+                for end in (0, -1):
+                    self._remove_hook(strokes, sid, end)
+        # 2) Then snap the ends and record the junctions.
         for sid, st in enumerate(strokes):
             if st["closed"]:
                 continue
